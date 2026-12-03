@@ -26,10 +26,11 @@ import { GithubIcon } from '@/components/GithubIcon';
 interface NavbarProps {
   onSyncSuccess?: () => void;
   userEmail?: string;
+  searchQuery?: string;
   onSearchChange?: (val: string) => void;
 }
 
-export function Navbar({ onSyncSuccess, onSearchChange }: NavbarProps) {
+export function Navbar({ onSyncSuccess, searchQuery, onSearchChange }: NavbarProps) {
   const pathname = usePathname();
   const { user, isAuthenticated, logout, switchDemoAccount } = useAuth();
   const [isSyncing, setIsSyncing] = useState(false);
@@ -145,6 +146,7 @@ export function Navbar({ onSyncSuccess, onSearchChange }: NavbarProps) {
           <input
             type="text"
             placeholder="Search repos..."
+            {...(searchQuery !== undefined ? { value: searchQuery } : {})}
             onChange={(e) => onSearchChange && onSearchChange(e.target.value)}
             className="bg-transparent border-none outline-none text-xs text-neutral-900 placeholder-neutral-400 w-24 focus:w-36 transition-all font-mono"
           />

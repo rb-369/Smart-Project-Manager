@@ -28,7 +28,8 @@ import {
   Loader2,
   Code,
   Trash2,
-  Check
+  Check,
+  Search
 } from 'lucide-react';
 
 type DashboardTab = 'ALL' | 'STARRED' | 'PRODUCTION' | 'IDEAS' | 'RESUME' | 'COLLEGE' | 'HIDDEN';
@@ -360,7 +361,7 @@ export default function DashboardPage() {
   return (
     <div className="min-h-screen bg-[#F6F3EC] text-black relative flex flex-col font-sans selection:bg-[#DFFF4F] selection:text-black">
       {/* Navigation Header */}
-      <Navbar onSyncSuccess={fetchProjects} onSearchChange={setSearchQuery} />
+      <Navbar onSyncSuccess={fetchProjects} searchQuery={searchQuery} onSearchChange={setSearchQuery} />
 
       {/* Floating Toast Notification */}
       {toastMessage && (
@@ -687,6 +688,33 @@ export default function DashboardPage() {
               )}
             </div>
           </div>
+        </div>
+
+        {/* Dedicated Search Bar (Position 2: above repo cards) */}
+        <div className="flex items-center gap-2.5 bg-white border border-neutral-200/90 focus-within:border-[#0047FF] focus-within:ring-2 focus-within:ring-[#0047FF]/10 rounded-xl px-3.5 py-2.5 shadow-xs transition-all">
+          <Search className="w-4 h-4 text-neutral-400 shrink-0" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder={
+              activeTab === 'IDEAS'
+                ? 'Search ideas by title, pitch, or tech stack...'
+                : 'Search repositories by name, language, description, or URL...'
+            }
+            aria-label="Search repositories and ideas"
+            className="w-full bg-transparent border-none outline-none text-xs font-mono text-neutral-900 placeholder-neutral-400"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              aria-label="Clear search"
+              className="p-1 rounded-lg text-neutral-400 hover:text-neutral-900 hover:bg-neutral-100 transition cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
 
         {/* Notice banner for Hidden tab */}
