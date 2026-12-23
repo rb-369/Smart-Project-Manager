@@ -6,7 +6,7 @@ import Link from 'next/link';
 import { api } from '@/lib/api';
 import { readCache, writeCache } from '@/lib/cache';
 import { useAuth } from '@/context/AuthContext';
-import { ProjectSummary, FutureProject, ParsedConcept, ProjectType, FutureProjectPriority } from '@/types';
+import { ProjectSummary, FutureProject, ParsedConcept, ProjectType, FutureProjectPriority, ProjectStatus } from '@/types';
 import { Navbar } from '@/components/Navbar';
 import { ProjectCard } from '@/components/ProjectCard';
 import { TriageModal } from '@/components/TriageModal';
@@ -34,7 +34,9 @@ import {
 } from 'lucide-react';
 
 type DashboardTab = 'ALL' | 'STARRED' | 'PRODUCTION' | 'IDEAS' | 'RESUME' | 'COLLEGE' | 'HIDDEN';
-type SortOption = 'DEFAULT' | 'PROGRESS' | 'RECENT' | 'NAME' | 'ORDER';
+type SortOption = 'DEFAULT' | 'STARS' | 'PROGRESS' | 'RECENT' | 'NAME' | 'ORDER';
+type UpdateWindowOption = 'ALL' | '7D' | '30D' | '90D' | 'STALE_90D';
+type StatusFilterOption = 'ALL' | ProjectStatus | 'NEEDS_REVIEW';
 
 export default function DashboardPage() {
   const router = useRouter();
@@ -45,6 +47,10 @@ export default function DashboardPage() {
   const [activeTab, setActiveTab] = useState<DashboardTab>('ALL');
   const [sortBy, setSortBy] = useState<SortOption>('DEFAULT');
   const [searchQuery, setSearchQuery] = useState('');
+  const [selectedLanguage, setSelectedLanguage] = useState<string>('ALL');
+  const [minStars, setMinStars] = useState<string>('ALL');
+  const [statusFilter, setStatusFilter] = useState<StatusFilterOption>('ALL');
+  const [updateWindow, setUpdateWindow] = useState<UpdateWindowOption>('ALL');
   const [activeTriageProject, setActiveTriageProject] = useState<ProjectSummary | null>(null);
   const [backendOffline, setBackendOffline] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -323,20 +329,76 @@ export default function DashboardPage() {
     baseList = nonHiddenProjects;
   }
 
-  // Search filtering
+  // Build dynamic language options with counts from the current tab list
+  const languageCounts = baseList.reduce<Record<string, number>>((acc, p) => {
+    const lang = p.primary_language?.trim();
+    if (lang) acc[lang] = (acc[lang] || 0) + 1;
+    return acc;
+  }, {});
+  const availableLanguages = Object.keys(languageCounts).sort((a, b) => a.localeCompare(b));
+
+  const hasActiveFilters =
+    selectedLanguage !== 'ALL' ||
+    minStars !== 'ALL' ||
+    statusFilter !== 'ALL' ||
+    updateWindow !== 'ALL' ||
+    searchQuery.trim().length > 0;
+
+  const resetAllFilters = () => {
+    setSelectedLanguage('ALL');
+    setMinStars('ALL');
+    setStatusFilter('ALL');
+    setUpdateWindow('ALL');
+    setSearchQuery('');
+  };
+
+  // Advanced search & attribute filtering
+  const nowMs = Date.now();
+  const DAY_MS = 24 * 60 * 60 * 1000;
   const searched = baseList.filter((p) => {
+    if (selectedLanguage !== 'ALL') {
+      if ((p.primary_language || '').toLowerCase() !== selectedLanguage.toLowerCase()) {
+        return false;
+      }
+    }
+
+    if (minStars !== 'ALL') {
+      const threshold = Number(minStars);
+      if ((p.stars_count || 0) < threshold) return false;
+    }
+
+    if (statusFilter === 'NEEDS_REVIEW') {
+      if (!p.needs_review) return false;
+    } else if (statusFilter !== 'ALL') {
+      if (p.status !== statusFilter) return false;
+    }
+
+    if (updateWindow !== 'ALL') {
+      const updatedMs = new Date(p.updated_at).getTime();
+      const ageDays = (nowMs - updatedMs) / DAY_MS;
+      if (updateWindow === '7D' && ageDays > 7) return false;
+      if (updateWindow === '30D' && ageDays > 30) return false;
+      if (updateWindow === '90D' && ageDays > 90) return false;
+      if (updateWindow === 'STALE_90D' && ageDays <= 90) return false;
+    }
+
     if (!searchQuery.trim()) return true;
     const query = searchQuery.toLowerCase();
     return (
       p.name.toLowerCase().includes(query) ||
       (p.description && p.description.toLowerCase().includes(query)) ||
+      (p.goal && p.goal.toLowerCase().includes(query)) ||
       (p.primary_language && p.primary_language.toLowerCase().includes(query)) ||
-      (p.live_url && p.live_url.toLowerCase().includes(query))
+      (p.live_url && p.live_url.toLowerCase().includes(query)) ||
+      (p.html_url && p.html_url.toLowerCase().includes(query))
     );
   });
 
   // Sorting for active projects
   const filteredProjects = [...searched].sort((a, b) => {
+    if (sortBy === 'STARS') {
+      return (b.stars_count || 0) - (a.stars_count || 0);
+    }
     if (sortBy === 'PROGRESS') {
       return b.progress_percentage - a.progress_percentage;
     }
@@ -693,6 +755,7 @@ export default function DashboardPage() {
                   className="bg-transparent text-neutral-900 font-bold uppercase outline-none cursor-pointer text-xs"
                 >
                   <option value="DEFAULT">★ Starred First</option>
+                  <option value="STARS">★ Most Stars</option>
                   <option value="ORDER">Custom Priority Order</option>
                   <option value="PROGRESS">Velocity Progress %</option>
                   <option value="RECENT">Recently Updated</option>
@@ -712,29 +775,178 @@ export default function DashboardPage() {
         </div>
 
         {/* Dedicated Search Bar (Position 2: above repo cards) */}
-        <div className="flex items-center gap-2.5 bg-white border border-neutral-200/90 focus-within:border-[#0047FF] focus-within:ring-2 focus-within:ring-[#0047FF]/10 rounded-xl px-3.5 py-2.5 shadow-xs transition-all">
-          <Search className="w-4 h-4 text-neutral-400 shrink-0" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder={
-              activeTab === 'IDEAS'
-                ? 'Search ideas by title, pitch, or tech stack...'
-                : 'Search repositories by name, language, description, or URL...'
-            }
-            aria-label="Search repositories and ideas"
-            className="w-full bg-transparent border-none outline-none text-xs font-mono text-neutral-900 placeholder-neutral-400"
-          />
-          {searchQuery && (
-            <button
-              type="button"
-              onClick={() => setSearchQuery('')}
-              aria-label="Clear search"
-              className="p-1 rounded-lg text-neutral-400 hover:text-neutral-900 hover:bg-neutral-100 transition cursor-pointer shrink-0"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
+        <div className="space-y-3">
+          <div className="flex items-center gap-2.5 bg-white border border-neutral-200/90 focus-within:border-[#0047FF] focus-within:ring-2 focus-within:ring-[#0047FF]/10 rounded-xl px-3.5 py-2.5 shadow-xs transition-all">
+            <Search className="w-4 h-4 text-neutral-400 shrink-0" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={
+                activeTab === 'IDEAS'
+                  ? 'Search ideas by title, pitch, or tech stack...'
+                  : 'Search repositories by name, language, description, goal, or URL...'
+              }
+              aria-label="Search repositories and ideas"
+              className="w-full bg-transparent border-none outline-none text-xs font-mono text-neutral-900 placeholder-neutral-400"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear search"
+                className="p-1 rounded-lg text-neutral-400 hover:text-neutral-900 hover:bg-neutral-100 transition cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          {/* Advanced Filter Bar: Language, Star Count, Status & Update Recency */}
+          {activeTab !== 'IDEAS' && (
+            <div className="flex flex-wrap items-center gap-2.5">
+              {/* Programming Language */}
+              <label className="flex items-center gap-1.5 bg-white border border-neutral-200/90 rounded-xl px-3 py-1.5 shadow-xs text-xs font-mono">
+                <Code className="w-3.5 h-3.5 text-[#0047FF] shrink-0" />
+                <span className="text-neutral-500 text-[10px] font-bold uppercase">Lang:</span>
+                <select
+                  value={selectedLanguage}
+                  onChange={(e) => setSelectedLanguage(e.target.value)}
+                  aria-label="Filter by programming language"
+                  className="bg-transparent text-neutral-900 font-bold outline-none cursor-pointer text-xs"
+                >
+                  <option value="ALL">All Languages</option>
+                  {availableLanguages.map((lang) => (
+                    <option key={lang} value={lang}>
+                      {lang} ({languageCounts[lang]})
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {/* Star Count */}
+              <label className="flex items-center gap-1.5 bg-white border border-neutral-200/90 rounded-xl px-3 py-1.5 shadow-xs text-xs font-mono">
+                <Star className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                <span className="text-neutral-500 text-[10px] font-bold uppercase">Stars:</span>
+                <select
+                  value={minStars}
+                  onChange={(e) => setMinStars(e.target.value)}
+                  aria-label="Filter by minimum star count"
+                  className="bg-transparent text-neutral-900 font-bold outline-none cursor-pointer text-xs"
+                >
+                  <option value="ALL">Any Stars</option>
+                  <option value="1">1+ ★</option>
+                  <option value="5">5+ ★</option>
+                  <option value="10">10+ ★</option>
+                  <option value="50">50+ ★</option>
+                </select>
+              </label>
+
+              {/* Project Status */}
+              <label className="flex items-center gap-1.5 bg-white border border-neutral-200/90 rounded-xl px-3 py-1.5 shadow-xs text-xs font-mono">
+                <SlidersHorizontal className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <span className="text-neutral-500 text-[10px] font-bold uppercase">Status:</span>
+                <select
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value as StatusFilterOption)}
+                  aria-label="Filter by project status"
+                  className="bg-transparent text-neutral-900 font-bold outline-none cursor-pointer text-xs"
+                >
+                  <option value="ALL">All Statuses</option>
+                  <option value="IN_PROGRESS">In Progress</option>
+                  <option value="COMPLETED">Completed</option>
+                  <option value="IDEATION">Ideation</option>
+                  <option value="PAUSED">Paused</option>
+                  <option value="ARCHIVED">Archived</option>
+                  <option value="NEEDS_REVIEW">Needs Review</option>
+                </select>
+              </label>
+
+              {/* Update Recency */}
+              <label className="flex items-center gap-1.5 bg-white border border-neutral-200/90 rounded-xl px-3 py-1.5 shadow-xs text-xs font-mono">
+                <Activity className="w-3.5 h-3.5 text-purple-600 shrink-0" />
+                <span className="text-neutral-500 text-[10px] font-bold uppercase">Updated:</span>
+                <select
+                  value={updateWindow}
+                  onChange={(e) => setUpdateWindow(e.target.value as UpdateWindowOption)}
+                  aria-label="Filter by update recency"
+                  className="bg-transparent text-neutral-900 font-bold outline-none cursor-pointer text-xs"
+                >
+                  <option value="ALL">Any Time</option>
+                  <option value="7D">Last 7 Days</option>
+                  <option value="30D">Last 30 Days</option>
+                  <option value="90D">Last 90 Days</option>
+                  <option value="STALE_90D">Stale (90d+)</option>
+                </select>
+              </label>
+
+              {/* Clear Filters Button */}
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={resetAllFilters}
+                  className="px-3 py-1.5 rounded-xl bg-neutral-900 text-[#DFFF4F] hover:bg-[#0047FF] hover:text-white text-[11px] font-mono font-bold uppercase transition cursor-pointer flex items-center gap-1 shadow-xs"
+                >
+                  <X className="w-3 h-3" />
+                  <span>Clear Filters</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Active Filter Chips */}
+          {activeTab !== 'IDEAS' && (selectedLanguage !== 'ALL' || minStars !== 'ALL' || statusFilter !== 'ALL' || updateWindow !== 'ALL') && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono font-bold uppercase">
+              {selectedLanguage !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedLanguage('ALL')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-blue-50 text-[#0047FF] border border-blue-200 hover:bg-blue-100 cursor-pointer transition"
+                >
+                  <span>Lang: {selectedLanguage}</span>
+                  <X className="w-2.5 h-2.5" />
+                </button>
+              )}
+              {minStars !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => setMinStars('ALL')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 cursor-pointer transition"
+                >
+                  <span>Stars: {minStars}+ ★</span>
+                  <X className="w-2.5 h-2.5" />
+                </button>
+              )}
+              {statusFilter !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter('ALL')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 cursor-pointer transition"
+                >
+                  <span>Status: {statusFilter.replace('_', ' ')}</span>
+                  <X className="w-2.5 h-2.5" />
+                </button>
+              )}
+              {updateWindow !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => setUpdateWindow('ALL')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-purple-50 text-purple-800 border border-purple-200 hover:bg-purple-100 cursor-pointer transition"
+                >
+                  <span>
+                    Updated:{' '}
+                    {updateWindow === '7D'
+                      ? 'Last 7d'
+                      : updateWindow === '30D'
+                      ? 'Last 30d'
+                      : updateWindow === '90D'
+                      ? 'Last 90d'
+                      : 'Stale 90d+'}
+                  </span>
+                  <X className="w-2.5 h-2.5" />
+                </button>
+              )}
+            </div>
           )}
         </div>
 
@@ -922,8 +1134,8 @@ export default function DashboardPage() {
                     : 'No repositories found'}
                 </h3>
                 <p className="text-xs text-neutral-600 max-w-sm mx-auto leading-relaxed font-mono">
-                  {searchQuery
-                    ? 'No results matched your search term. Try adjusting filters.'
+                  {hasActiveFilters
+                    ? 'No repositories matched your active search or filter criteria.'
                     : activeTab === 'STARRED'
                     ? 'Click the star icon on any project card to pin it here.'
                     : activeTab === 'PRODUCTION'
@@ -932,6 +1144,17 @@ export default function DashboardPage() {
                     ? 'You have not hidden any repositories yet.'
                     : 'Click "Sync" in the top bar to pull repositories from GitHub.'}
                 </p>
+                {hasActiveFilters && (
+                  <div className="pt-2">
+                    <button
+                      type="button"
+                      onClick={resetAllFilters}
+                      className="px-4 py-2 rounded-xl bg-neutral-900 text-[#DFFF4F] hover:bg-[#0047FF] hover:text-white text-xs font-mono font-bold uppercase transition cursor-pointer shadow-xs"
+                    >
+                      Reset Filters
+                    </button>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
