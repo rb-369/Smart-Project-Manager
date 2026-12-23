@@ -1,8 +1,8 @@
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlmodel import Session, select, func
+from sqlmodel import Session, select, func, or_
 
 from app.core.database import get_session
 from app.models.user import User
@@ -85,11 +85,16 @@ def list_projects(
     is_starred: Optional[bool] = Query(None),
     is_hidden: Optional[bool] = Query(None, description="Filter hidden projects (None = all non-hidden)"),
     has_live_url: Optional[bool] = Query(None),
+    language: Optional[str] = Query(None, description="Filter by programming language (comma-separated supported)"),
+    min_stars: Optional[int] = Query(None, ge=0, description="Minimum GitHub star count"),
+    updated_within_days: Optional[int] = Query(None, ge=1, description="Only projects updated within the last N days"),
+    stale_days: Optional[int] = Query(None, ge=1, description="Only projects not updated in the last N days"),
+    sort_by: Optional[str] = Query(None, description="Sort order: default, stars, progress, recent, name, order"),
     search: Optional[str] = Query(None),
     current_user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ):
-    """List all projects belonging to the user with dynamic progress and feature counts."""
+    """List all projects belonging to the user with dynamic progress, feature counts, and advanced filtering."""
     query = select(Project).where(Project.user_id == current_user.id)
 
     if status_filter:
@@ -104,14 +109,44 @@ def list_projects(
         query = query.where(Project.is_hidden == is_hidden)
     if has_live_url is True:
         query = query.where(Project.live_url.is_not(None))
+    if language:
+        langs = [l.strip().lower() for l in language.split(",") if l.strip()]
+        if langs:
+            query = query.where(func.lower(Project.primary_language).in_(langs))
+    if min_stars is not None:
+        query = query.where(Project.stars_count >= min_stars)
+    if updated_within_days is not None:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=updated_within_days)
+        query = query.where(Project.updated_at >= cutoff)
+    if stale_days is not None:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=stale_days)
+        query = query.where(Project.updated_at < cutoff)
     if search:
-        query = query.where(Project.name.ilike(f"%{search.strip()}%"))
+        term = f"%{search.strip()}%"
+        query = query.where(
+            or_(
+                Project.name.ilike(term),
+                Project.description.ilike(term),
+                Project.primary_language.ilike(term),
+                Project.live_url.ilike(term),
+            )
+        )
 
-    query = query.order_by(
-        Project.is_starred.desc(),
-        Project.order_index.asc(),
-        Project.updated_at.desc(),
-    )
+    sort_key = (sort_by or "default").lower()
+    if sort_key == "stars":
+        query = query.order_by(Project.stars_count.desc(), Project.updated_at.desc())
+    elif sort_key == "recent":
+        query = query.order_by(Project.updated_at.desc())
+    elif sort_key == "name":
+        query = query.order_by(Project.name.asc())
+    elif sort_key == "order":
+        query = query.order_by(Project.order_index.asc(), Project.updated_at.desc())
+    else:
+        query = query.order_by(
+            Project.is_starred.desc(),
+            Project.order_index.asc(),
+            Project.updated_at.desc(),
+        )
     projects = session.exec(query).all()
 
     # Batch-fetch all features in one query to avoid N+1 database round-trips
@@ -124,7 +159,10 @@ def list_projects(
         for f in all_features:
             features_by_project.setdefault(f.project_id, []).append(f)
 
-    return [_to_project_summary(p, features_by_project.get(p.id, [])) for p in projects]
+    results = [_to_project_summary(p, features_by_project.get(p.id, [])) for p in projects]
+    if sort_key == "progress":
+        results.sort(key=lambda item: item.progress_percentage, reverse=True)
+    return results
 
 
 @router.patch("/reorder", response_model=List[ProjectSummaryResponse])

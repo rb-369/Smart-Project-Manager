@@ -266,3 +266,65 @@ def test_parse_raw_concept_endpoint(client: TestClient, auth_headers: dict):
     assert created["raw_message"] == raw_whatsapp_text
 
 
+def test_advanced_project_filtering(client: TestClient, session: Session, auth_headers: dict):
+    """Test filtering projects by language, min_stars, status, updated recency, search, and sort_by."""
+    from datetime import datetime, timedelta, timezone
+    from app.models.project import Project
+    from app.models.enums import ProjectStatus
+
+    p_py = client.post(
+        f"{settings.API_V1_STR}/projects",
+        json={"name": "fastapi-gateway", "description": "High-speed API proxy", "primary_language": "Python", "status": "IN_PROGRESS"},
+        headers=auth_headers,
+    ).json()
+    p_ts = client.post(
+        f"{settings.API_V1_STR}/projects",
+        json={"name": "nextjs-studio", "description": "Design system playground", "primary_language": "TypeScript", "status": "COMPLETED"},
+        headers=auth_headers,
+    ).json()
+    p_go = client.post(
+        f"{settings.API_V1_STR}/projects",
+        json={"name": "old-go-cli", "description": "Legacy terminal helper", "primary_language": "Go", "status": "PAUSED"},
+        headers=auth_headers,
+    ).json()
+
+    # Set stars counts and an older updated_at timestamp on the Go project
+    import uuid
+    db_py = session.get(Project, uuid.UUID(p_py["id"]))
+    db_ts = session.get(Project, uuid.UUID(p_ts["id"]))
+    db_go = session.get(Project, uuid.UUID(p_go["id"]))
+    db_py.stars_count = 12
+    db_ts.stars_count = 45
+    db_go.stars_count = 2
+    db_go.updated_at = datetime.now(timezone.utc) - timedelta(days=120)
+    session.add_all([db_py, db_ts, db_go])
+    session.commit()
+
+    # Language filter (case-insensitive, comma-separated)
+    lang_resp = client.get(f"{settings.API_V1_STR}/projects?language=python,go", headers=auth_headers).json()
+    assert {p["id"] for p in lang_resp} == {p_py["id"], p_go["id"]}
+
+    # Min stars filter
+    stars_resp = client.get(f"{settings.API_V1_STR}/projects?min_stars=10", headers=auth_headers).json()
+    assert {p["id"] for p in stars_resp} == {p_py["id"], p_ts["id"]}
+
+    # Status filter
+    status_resp = client.get(f"{settings.API_V1_STR}/projects?status={ProjectStatus.COMPLETED.value}", headers=auth_headers).json()
+    assert [p["id"] for p in status_resp] == [p_ts["id"]]
+
+    # Update recency filters
+    recent_resp = client.get(f"{settings.API_V1_STR}/projects?updated_within_days=30", headers=auth_headers).json()
+    assert {p["id"] for p in recent_resp} == {p_py["id"], p_ts["id"]}
+
+    stale_resp = client.get(f"{settings.API_V1_STR}/projects?stale_days=90", headers=auth_headers).json()
+    assert [p["id"] for p in stale_resp] == [p_go["id"]]
+
+    # Search across description & language
+    search_resp = client.get(f"{settings.API_V1_STR}/projects?search=playground", headers=auth_headers).json()
+    assert [p["id"] for p in search_resp] == [p_ts["id"]]
+
+    # Sort by stars desc
+    sorted_resp = client.get(f"{settings.API_V1_STR}/projects?sort_by=stars", headers=auth_headers).json()
+    assert [p["id"] for p in sorted_resp] == [p_ts["id"], p_py["id"], p_go["id"]]
+
+
