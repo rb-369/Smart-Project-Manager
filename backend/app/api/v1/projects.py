@@ -114,15 +114,17 @@ def list_projects(
     )
     projects = session.exec(query).all()
 
-    # Pre-fetch features for efficient calculation
-    results: List[ProjectSummaryResponse] = []
-    for p in projects:
-        features = session.exec(
-            select(Feature).where(Feature.project_id == p.id)
+    # Batch-fetch all features in one query to avoid N+1 database round-trips
+    project_ids = [p.id for p in projects]
+    features_by_project: dict = {}
+    if project_ids:
+        all_features = session.exec(
+            select(Feature).where(Feature.project_id.in_(project_ids))
         ).all()
-        results.append(_to_project_summary(p, features))
+        for f in all_features:
+            features_by_project.setdefault(f.project_id, []).append(f)
 
-    return results
+    return [_to_project_summary(p, features_by_project.get(p.id, [])) for p in projects]
 
 
 @router.patch("/reorder", response_model=List[ProjectSummaryResponse])
@@ -156,11 +158,15 @@ def reorder_projects(
         .order_by(Project.is_starred.desc(), Project.order_index.asc(), Project.updated_at.desc())
     )
     all_p = session.exec(query).all()
-    results: List[ProjectSummaryResponse] = []
-    for p in all_p:
-        features = session.exec(select(Feature).where(Feature.project_id == p.id)).all()
-        results.append(_to_project_summary(p, features))
-    return results
+    project_ids = [p.id for p in all_p]
+    features_by_project: dict = {}
+    if project_ids:
+        all_features = session.exec(
+            select(Feature).where(Feature.project_id.in_(project_ids))
+        ).all()
+        for f in all_features:
+            features_by_project.setdefault(f.project_id, []).append(f)
+    return [_to_project_summary(p, features_by_project.get(p.id, [])) for p in all_p]
 
 
 @router.post("", response_model=ProjectSummaryResponse, status_code=status.HTTP_201_CREATED)

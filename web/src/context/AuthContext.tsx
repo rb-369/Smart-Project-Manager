@@ -3,7 +3,10 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import { api } from '@/lib/api';
+import { readCache, writeCache, removeCache } from '@/lib/cache';
 import { User } from '@/types';
+
+const USER_CACHE_KEY = 'devcommand_cache_user';
 
 interface AuthResponse {
   tokens: {
@@ -43,19 +46,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const fetchCurrentUser = useCallback(async () => {
     if (!api.isAuthenticated()) {
+      removeCache(USER_CACHE_KEY);
       setUser(null);
       setLoading(false);
       return;
     }
 
+    // Hydrate cached user immediately so routes don't block on cold-start /auth/me
+    const cachedUser = readCache<User>(USER_CACHE_KEY);
+    if (cachedUser) {
+      setUser(cachedUser);
+      setLoading(false);
+    }
+
     try {
       const profile = await api.get<User>('/auth/me');
       setUser(profile);
+      writeCache(USER_CACHE_KEY, profile);
     } catch (err: any) {
       console.warn('[DevCommand Auth] Session restoration issue:', err);
       // Only clear tokens if the server explicitly confirmed 401 Unauthorized and it was not a network/cold-start error
       if (!err?.isNetworkError && err?.status === 401) {
         api.clearTokens();
+        removeCache(USER_CACHE_KEY);
         setUser(null);
       }
     } finally {
@@ -140,6 +153,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const logout = () => {
     api.clearTokens();
+    removeCache(USER_CACHE_KEY);
     setUser(null);
     router.push('/login');
   };

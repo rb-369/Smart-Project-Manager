@@ -4,6 +4,7 @@ import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { api } from '@/lib/api';
+import { readCache, writeCache } from '@/lib/cache';
 import { useAuth } from '@/context/AuthContext';
 import { ProjectSummary, FutureProject, ParsedConcept, ProjectType, FutureProjectPriority } from '@/types';
 import { Navbar } from '@/components/Navbar';
@@ -68,18 +69,38 @@ export default function DashboardPage() {
 
   const fetchProjects = async () => {
     if (!api.isAuthenticated()) return;
-    try {
+    const projCacheKey = `devcommand_cache_projects_${user?.id || 'default'}`;
+    const ideasCacheKey = `devcommand_cache_ideas_${user?.id || 'default'}`;
+    const cachedProjects = readCache<ProjectSummary[]>(projCacheKey);
+    const cachedIdeas = readCache<FutureProject[]>(ideasCacheKey);
+
+    if (cachedProjects) {
+      setProjects(cachedProjects);
+      setLoading(false);
+    } else {
       setLoading(true);
+    }
+    if (cachedIdeas) {
+      setIdeas(cachedIdeas);
+    }
+
+    try {
       setBackendOffline(false);
       const [projRes, ideasRes]: [any, any] = await Promise.all([
         api.get('/projects'),
-        api.get('/future-projects').catch(() => []),
+        api.get('/future-projects').catch(() => cachedIdeas || []),
       ]);
-      setProjects(projRes || []);
-      setIdeas(ideasRes || []);
+      const nextProjects = projRes || [];
+      const nextIdeas = ideasRes || [];
+      setProjects(nextProjects);
+      setIdeas(nextIdeas);
+      writeCache(projCacheKey, nextProjects);
+      writeCache(ideasCacheKey, nextIdeas);
     } catch (err: any) {
       console.warn('Unable to load projects from backend:', err?.message || err);
-      setBackendOffline(true);
+      if (!cachedProjects) {
+        setBackendOffline(true);
+      }
     } finally {
       setLoading(false);
     }

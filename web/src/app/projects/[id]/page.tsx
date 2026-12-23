@@ -3,6 +3,7 @@
 import { useState, useEffect, Suspense } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { api } from '@/lib/api';
+import { readCache, writeCache } from '@/lib/cache';
 import { useAuth } from '@/context/AuthContext';
 import { ProjectDetail, Feature, FeaturePriority, FeatureStatus, SuggestedFeature } from '@/types';
 import { Navbar } from '@/components/Navbar';
@@ -50,6 +51,81 @@ function ProjectDetailContent() {
   const [liveUrlInput, setLiveUrlInput] = useState('');
   const [liveUrlSaving, setLiveUrlSaving] = useState(false);
 
+  // Selected task detail / edit modal state
+  const [selectedFeature, setSelectedFeature] = useState<Feature | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editDescription, setEditDescription] = useState('');
+  const [editPriority, setEditPriority] = useState<FeaturePriority>('P1');
+  const [editStatus, setEditStatus] = useState<FeatureStatus>('BACKLOG');
+  const [isSavingFeature, setIsSavingFeature] = useState(false);
+
+  const PRIORITY_WEIGHTS: Record<FeaturePriority, number> = {
+    P0: 4,
+    P1: 3,
+    P2: 2,
+    P3: 1,
+  };
+
+  const applyProjectUpdate = (updater: (prev: ProjectDetail) => ProjectDetail) => {
+    setProject((prev) => {
+      if (!prev) return prev;
+      const updated = updater(prev);
+      const features = updated.features;
+      const completed = features.filter((f) => f.status === 'DONE').length;
+      const totalWeight = features.reduce((sum, f) => sum + (PRIORITY_WEIGHTS[f.priority] || 1), 0);
+      const doneWeight = features
+        .filter((f) => f.status === 'DONE')
+        .reduce((sum, f) => sum + (PRIORITY_WEIGHTS[f.priority] || 1), 0);
+      const progress = updated.use_manual_progress && updated.manual_progress_override != null
+        ? updated.manual_progress_override
+        : totalWeight > 0
+          ? Math.round((doneWeight / totalWeight) * 100)
+          : 0;
+      const finalProject: ProjectDetail = {
+        ...updated,
+        total_features: features.length,
+        completed_features: completed,
+        progress_percentage: progress,
+      };
+      writeCache(`devcommand_cache_project_${projectId}`, finalProject);
+      return finalProject;
+    });
+  };
+
+  const openFeatureModal = (feature: Feature) => {
+    setSelectedFeature(feature);
+    setEditTitle(feature.title);
+    setEditDescription(feature.description || '');
+    setEditPriority(feature.priority);
+    setEditStatus(feature.status);
+  };
+
+  const handleSaveFeatureDetails = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedFeature || !editTitle.trim()) return;
+
+    const payload = {
+      title: editTitle.trim(),
+      description: editDescription.trim(),
+      priority: editPriority,
+      status: editStatus,
+    };
+
+    try {
+      setIsSavingFeature(true);
+      const updated = await api.patch<Feature>(`/features/${selectedFeature.id}`, payload);
+      applyProjectUpdate((prev) => ({
+        ...prev,
+        features: prev.features.map((f) => (f.id === updated.id ? updated : f)),
+      }));
+      setSelectedFeature(null);
+    } catch (err: any) {
+      alert(`Failed to update task: ${err.message}`);
+    } finally {
+      setIsSavingFeature(false);
+    }
+  };
+
   // Route protection
   useEffect(() => {
     if (!authLoading && !isAuthenticated) {
@@ -57,15 +133,29 @@ function ProjectDetailContent() {
     }
   }, [authLoading, isAuthenticated, projectId, router]);
 
-  const fetchProject = async () => {
+  const fetchProject = async (options?: { silent?: boolean }) => {
     if (!api.isAuthenticated()) return;
-    try {
+    const cacheKey = `devcommand_cache_project_${projectId}`;
+    const cached = readCache<ProjectDetail>(cacheKey);
+
+    if (cached && !options?.silent) {
+      setProject(cached);
+      setLiveUrlInput(cached.live_url || '');
+      setLoading(false);
+    } else if (!options?.silent) {
       setLoading(true);
-      const res: any = await api.get(`/projects/${projectId}`);
+    }
+
+    try {
+      const res = await api.get<ProjectDetail>(`/projects/${projectId}`);
       setProject(res);
       setLiveUrlInput(res.live_url || '');
+      setError(null);
+      writeCache(cacheKey, res);
     } catch (err: any) {
-      setError(err.message || 'Failed to load project details');
+      if (!cached) {
+        setError(err.message || 'Failed to load project details');
+      }
     } finally {
       setLoading(false);
     }
@@ -116,13 +206,16 @@ function ProjectDetailContent() {
 
     try {
       setIsAdding(true);
-      await api.post(`/projects/${projectId}/features`, {
+      const created = await api.post<Feature>(`/projects/${projectId}/features`, {
         title: newTitle.trim(),
         priority: newPriority,
         description: newDescription.trim() || undefined,
         status: 'BACKLOG',
       });
-      fetchProject();
+      applyProjectUpdate((prev) => ({
+        ...prev,
+        features: [...prev.features, created],
+      }));
       setNewTitle('');
       setNewDescription('');
       setNewPriority('P1');
@@ -137,22 +230,42 @@ function ProjectDetailContent() {
     const nextStatus: FeatureStatus =
       feature.status === 'DONE' ? 'BACKLOG' : feature.status === 'BACKLOG' ? 'IN_PROGRESS' : 'DONE';
 
+    // Optimistic update for instant UI feedback
+    applyProjectUpdate((prev) => ({
+      ...prev,
+      features: prev.features.map((f) =>
+        f.id === feature.id ? { ...f, status: nextStatus } : f
+      ),
+    }));
+
     try {
-      await api.patch(`/features/${feature.id}`, { status: nextStatus });
-      fetchProject();
+      const updated = await api.patch<Feature>(`/features/${feature.id}`, { status: nextStatus });
+      applyProjectUpdate((prev) => ({
+        ...prev,
+        features: prev.features.map((f) => (f.id === updated.id ? updated : f)),
+      }));
     } catch (err: any) {
       alert(`Failed to update status: ${err.message}`);
+      fetchProject({ silent: true });
     }
   };
 
   const handleDeleteFeature = async (featureId: string) => {
     if (!confirm('Are you sure you want to remove this feature?')) return;
 
+    applyProjectUpdate((prev) => ({
+      ...prev,
+      features: prev.features.filter((f) => f.id !== featureId),
+    }));
+    if (selectedFeature?.id === featureId) {
+      setSelectedFeature(null);
+    }
+
     try {
       await api.delete(`/features/${featureId}`);
-      fetchProject();
     } catch (err: any) {
       alert(`Failed to delete feature: ${err.message}`);
+      fetchProject({ silent: true });
     }
   };
 
@@ -172,14 +285,17 @@ function ProjectDetailContent() {
 
   const handleAddAiFeature = async (feature: SuggestedFeature) => {
     try {
-      await api.post(`/projects/${projectId}/features`, {
+      const created = await api.post<Feature>(`/projects/${projectId}/features`, {
         title: feature.title,
         priority: feature.priority,
         description: feature.description,
         status: 'BACKLOG',
       });
       setAiSuggestions((prev) => prev.filter((f) => f.title !== feature.title));
-      fetchProject();
+      applyProjectUpdate((prev) => ({
+        ...prev,
+        features: [...prev.features, created],
+      }));
     } catch (err: any) {
       alert(`Failed to add feature: ${err.message}`);
     }
@@ -518,22 +634,43 @@ function ProjectDetailContent() {
                 backlogFeatures.map((f) => {
                   const badge = priorityBadges[f.priority] || priorityBadges['P2'];
                   return (
-                    <div key={f.id} className="bg-white text-black border-2 border-black shadow-[3px_3px_0px_#000000] p-4 space-y-3 hover:-translate-y-0.5 hover:shadow-[5px_5px_0px_#000000] transition-all">
+                    <div
+                      key={f.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => openFeatureModal(f)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          openFeatureModal(f);
+                        }
+                      }}
+                      className="bg-white text-black border-2 border-black shadow-[3px_3px_0px_#000000] p-4 space-y-3 hover:-translate-y-0.5 hover:shadow-[5px_5px_0px_#000000] transition-all cursor-pointer group focus:outline-none focus:ring-2 focus:ring-[#0047FF]"
+                    >
                       <div className="flex items-start justify-between gap-2">
-                        <p className="text-xs font-black text-black leading-snug">{f.title}</p>
+                        <p className="text-xs font-black text-black leading-snug group-hover:text-[#0047FF] transition-colors">{f.title}</p>
                         <button
                           type="button"
-                          onClick={() => handleDeleteFeature(f.id)}
-                          className="text-neutral-400 hover:text-rose-600 transition p-1 cursor-pointer"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDeleteFeature(f.id);
+                          }}
+                          className="text-neutral-400 hover:text-rose-600 transition p-1 cursor-pointer shrink-0"
+                          aria-label="Delete task"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </div>
 
                       {f.description && (
-                        <p className="text-[11px] text-neutral-600 leading-relaxed line-clamp-2 font-mono">
-                          {f.description}
-                        </p>
+                        <div className="space-y-1">
+                          <p className="text-[11px] text-neutral-600 leading-relaxed line-clamp-2 font-mono">
+                            {f.description}
+                          </p>
+                          <span className="inline-block text-[9px] font-mono font-bold uppercase tracking-wider text-[#0047FF]/80 group-hover:underline">
+                            Click to view full details &rarr;
+                          </span>
+                        </div>
                       )}
 
                       <div className="flex items-center justify-between pt-2 border-t-2 border-black">
@@ -544,7 +681,10 @@ function ProjectDetailContent() {
 
                         <button
                           type="button"
-                          onClick={() => handleToggleStatus(f)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleToggleStatus(f);
+                          }}
                           className="text-[11px] font-mono text-[#0047FF] hover:underline cursor-pointer font-black uppercase transition flex items-center gap-1"
                         >
                           <span>Mark In Progress</span>
@@ -579,17 +719,44 @@ function ProjectDetailContent() {
                 inProgressFeatures.map((f) => {
                   const badge = priorityBadges[f.priority] || priorityBadges['P2'];
                   return (
-                    <div key={f.id} className="bg-white text-black border-2 border-black shadow-[3px_3px_0px_#000000] p-4 space-y-3 hover:-translate-y-0.5 hover:shadow-[5px_5px_0px_#000000] transition-all">
+                    <div
+                      key={f.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => openFeatureModal(f)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          openFeatureModal(f);
+                        }
+                      }}
+                      className="bg-white text-black border-2 border-black shadow-[3px_3px_0px_#000000] p-4 space-y-3 hover:-translate-y-0.5 hover:shadow-[5px_5px_0px_#000000] transition-all cursor-pointer group focus:outline-none focus:ring-2 focus:ring-[#0047FF]"
+                    >
                       <div className="flex items-start justify-between gap-2">
-                        <p className="text-xs font-black text-black leading-snug">{f.title}</p>
+                        <p className="text-xs font-black text-black leading-snug group-hover:text-[#0047FF] transition-colors">{f.title}</p>
                         <button
                           type="button"
-                          onClick={() => handleDeleteFeature(f.id)}
-                          className="text-neutral-400 hover:text-rose-600 transition p-1 cursor-pointer"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDeleteFeature(f.id);
+                          }}
+                          className="text-neutral-400 hover:text-rose-600 transition p-1 cursor-pointer shrink-0"
+                          aria-label="Delete task"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </div>
+
+                      {f.description && (
+                        <div className="space-y-1">
+                          <p className="text-[11px] text-neutral-600 leading-relaxed line-clamp-2 font-mono">
+                            {f.description}
+                          </p>
+                          <span className="inline-block text-[9px] font-mono font-bold uppercase tracking-wider text-[#0047FF]/80 group-hover:underline">
+                            Click to view full details &rarr;
+                          </span>
+                        </div>
+                      )}
 
                       <div className="flex items-center justify-between pt-2 border-t-2 border-black">
                         <span className={`text-[10px] font-mono font-black px-2 py-0.5 uppercase flex items-center gap-1.5 ${badge.bg}`}>
@@ -599,7 +766,10 @@ function ProjectDetailContent() {
 
                         <button
                           type="button"
-                          onClick={() => handleToggleStatus(f)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleToggleStatus(f);
+                          }}
                           className="text-[11px] font-mono text-[#0047FF] hover:underline cursor-pointer font-black uppercase transition flex items-center gap-1"
                         >
                           <span>Mark Done</span>
@@ -632,20 +802,42 @@ function ProjectDetailContent() {
                 </div>
               ) : (
                 doneFeatures.map((f) => (
-                  <div key={f.id} className="bg-[#FAF7EE] text-black border-2 border-black shadow-[2px_2px_0px_#000000] p-4 space-y-2">
+                  <div
+                    key={f.id}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => openFeatureModal(f)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        openFeatureModal(f);
+                      }
+                    }}
+                    className="bg-[#FAF7EE] text-black border-2 border-black shadow-[2px_2px_0px_#000000] p-4 space-y-2 hover:-translate-y-0.5 hover:shadow-[4px_4px_0px_#000000] transition-all cursor-pointer group focus:outline-none focus:ring-2 focus:ring-[#0047FF]"
+                  >
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <CheckCircle2 className="w-4 h-4 text-black shrink-0" />
-                        <p className="text-xs font-black text-neutral-600 line-through">{f.title}</p>
+                        <p className="text-xs font-black text-neutral-600 line-through group-hover:text-black transition-colors">{f.title}</p>
                       </div>
                       <button
                         type="button"
-                        onClick={() => handleDeleteFeature(f.id)}
-                        className="text-neutral-400 hover:text-rose-600 transition p-1 cursor-pointer"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeleteFeature(f.id);
+                        }}
+                        className="text-neutral-400 hover:text-rose-600 transition p-1 cursor-pointer shrink-0"
+                        aria-label="Delete task"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     </div>
+
+                    {f.description && (
+                      <p className="text-[11px] text-neutral-500 leading-relaxed line-clamp-2 font-mono pl-6">
+                        {f.description}
+                      </p>
+                    )}
 
                     <div className="flex items-center justify-between pt-2 border-t-2 border-black">
                       <span className="text-[10px] font-mono text-black font-black uppercase bg-[#BBF7D0] px-1.5 py-0.5 border border-black">
@@ -653,7 +845,10 @@ function ProjectDetailContent() {
                       </span>
                       <button
                         type="button"
-                        onClick={() => handleToggleStatus(f)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleToggleStatus(f);
+                        }}
                         className="text-[10px] font-mono text-neutral-600 hover:text-black transition cursor-pointer font-black uppercase"
                       >
                         Reopen
@@ -667,6 +862,126 @@ function ProjectDetailContent() {
 
         </div>
       </main>
+
+      {/* Task Detail & Edit Modal */}
+      {selectedFeature && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4"
+          onClick={() => setSelectedFeature(null)}
+        >
+          <div
+            className="bg-white border-3 border-black shadow-[10px_10px_0px_#000000] w-full max-w-lg max-h-[85vh] overflow-hidden text-black"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <form onSubmit={handleSaveFeatureDetails} className="p-6 max-h-[85vh] overflow-y-auto space-y-4">
+              <div className="flex items-center justify-between pb-3 border-b-2 border-black">
+                <div className="flex items-center gap-2">
+                  <span className={`text-[10px] font-mono font-black px-2 py-0.5 uppercase ${(priorityBadges[editPriority] || priorityBadges['P2']).bg}`}>
+                    {editPriority}
+                  </span>
+                  <h3 className="font-black text-sm text-black uppercase tracking-tight">Task Details</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedFeature(null)}
+                  className="p-1 bg-[#FAF7EE] border border-black hover:bg-black hover:text-white transition cursor-pointer"
+                  aria-label="Close modal"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-[10px] font-mono font-black uppercase text-neutral-600">
+                  Title
+                </label>
+                <input
+                  type="text"
+                  value={editTitle}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                  required
+                  className="w-full bg-[#FAF7EE] border-2 border-black focus:border-[#0047FF] focus:bg-white px-3 py-2 text-xs font-bold text-black focus:outline-none transition"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-[10px] font-mono font-black uppercase text-neutral-600">
+                  Description
+                </label>
+                <textarea
+                  value={editDescription}
+                  onChange={(e) => setEditDescription(e.target.value)}
+                  rows={6}
+                  placeholder="Add detailed notes, acceptance criteria, or context for this task..."
+                  className="w-full bg-[#FAF7EE] border-2 border-black focus:border-[#0047FF] focus:bg-white px-3 py-2.5 text-xs font-mono leading-relaxed text-black placeholder-neutral-400 focus:outline-none transition resize-y whitespace-pre-wrap"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label className="block text-[10px] font-mono font-black uppercase text-neutral-600">
+                    Priority
+                  </label>
+                  <select
+                    value={editPriority}
+                    onChange={(e) => setEditPriority(e.target.value as FeaturePriority)}
+                    className="w-full bg-[#FAF7EE] border-2 border-black focus:border-[#0047FF] px-3 py-2 text-xs font-mono font-black uppercase text-black focus:outline-none cursor-pointer"
+                  >
+                    <option value="P0">P0 Immediate (4x)</option>
+                    <option value="P1">P1 High (3x)</option>
+                    <option value="P2">P2 Medium (2x)</option>
+                    <option value="P3">P3 Low (1x)</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-[10px] font-mono font-black uppercase text-neutral-600">
+                    Status
+                  </label>
+                  <select
+                    value={editStatus}
+                    onChange={(e) => setEditStatus(e.target.value as FeatureStatus)}
+                    className="w-full bg-[#FAF7EE] border-2 border-black focus:border-[#0047FF] px-3 py-2 text-xs font-mono font-black uppercase text-black focus:outline-none cursor-pointer"
+                  >
+                    <option value="BACKLOG">Backlog</option>
+                    <option value="IN_PROGRESS">In Progress</option>
+                    <option value="DONE">Shipped / Merged</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between pt-3 border-t-2 border-black gap-3">
+                <button
+                  type="button"
+                  onClick={() => handleDeleteFeature(selectedFeature.id)}
+                  className="px-3 py-2 bg-white text-rose-600 border-2 border-black font-mono text-xs font-black uppercase hover:bg-rose-600 hover:text-white transition cursor-pointer flex items-center gap-1.5"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete</span>
+                </button>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedFeature(null)}
+                    className="px-4 py-2 bg-[#FAF7EE] text-black border-2 border-black font-mono text-xs font-black uppercase hover:bg-neutral-200 transition cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSavingFeature || !editTitle.trim()}
+                    className="px-5 py-2 bg-[#DFFF4F] text-black border-2 border-black font-mono text-xs font-black uppercase shadow-[2px_2px_0px_#000000] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none hover:bg-black hover:text-[#DFFF4F] transition cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    {isSavingFeature ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                    <span>Save Changes</span>
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* AI Feature Suggestions Modal */}
       {showAiModal && (
