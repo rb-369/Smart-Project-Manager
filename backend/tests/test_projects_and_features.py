@@ -328,3 +328,41 @@ def test_advanced_project_filtering(client: TestClient, session: Session, auth_h
     assert [p["id"] for p in sorted_resp] == [p_ts["id"], p_py["id"], p_go["id"]]
 
 
+def test_project_health_analytics(client: TestClient, auth_headers: dict):
+    """Test portfolio health analytics endpoint returns activity, languages, open issues, and scores."""
+    p1 = client.post(
+        f"{settings.API_V1_STR}/projects",
+        json={"name": "analytics-api", "description": "Core API", "primary_language": "Python", "live_url": "https://api.example.com"},
+        headers=auth_headers,
+    ).json()
+    client.post(
+        f"{settings.API_V1_STR}/projects",
+        json={"name": "analytics-web", "primary_language": "TypeScript"},
+        headers=auth_headers,
+    )
+
+    client.post(
+        f"{settings.API_V1_STR}/projects/{p1['id']}/features",
+        json={"title": "Fix timeout bug", "priority": "P0", "status": "BACKLOG"},
+        headers=auth_headers,
+    )
+    client.post(
+        f"{settings.API_V1_STR}/projects/{p1['id']}/features",
+        json={"title": "Ship metrics", "priority": "P1", "status": "DONE"},
+        headers=auth_headers,
+    )
+
+    resp = client.get(f"{settings.API_V1_STR}/projects/analytics/health", headers=auth_headers)
+    assert resp.status_code == 200
+    data = resp.json()
+
+    assert data["summary"]["total_repositories"] == 2
+    assert data["summary"]["open_issues"] == 1
+    assert data["summary"]["completed_tasks"] == 1
+    assert len(data["commit_activity"]) == 12
+    assert data["open_issues_by_priority"]["P0"] == 1
+    assert {item["language"] for item in data["language_distribution"]} == {"Python", "TypeScript"}
+    assert len(data["repositories"]) == 2
+    assert 0 <= data["summary"]["avg_health_score"] <= 100
+
+

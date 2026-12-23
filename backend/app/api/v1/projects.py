@@ -242,6 +242,186 @@ def create_project(
     return _to_project_summary(project, [])
 
 
+@router.get("/analytics/health")
+def get_projects_health_analytics(
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+):
+    """Return portfolio-wide repository health analytics: activity, languages, open issues, and per-repo scores."""
+    projects = session.exec(
+        select(Project).where(
+            Project.user_id == current_user.id,
+            Project.is_hidden == False,  # noqa: E712
+        )
+    ).all()
+
+    project_ids = [p.id for p in projects]
+    features_by_project: dict = {}
+    all_features: List[Feature] = []
+    if project_ids:
+        all_features = session.exec(
+            select(Feature).where(Feature.project_id.in_(project_ids))
+        ).all()
+        for f in all_features:
+            features_by_project.setdefault(f.project_id, []).append(f)
+
+    now = datetime.now(timezone.utc)
+
+    def _aware(dt: Optional[datetime]) -> datetime:
+        if dt is None:
+            return now
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+    # 1. Language distribution
+    lang_map: dict = {}
+    for p in projects:
+        lang = (p.primary_language or "Other").strip() or "Other"
+        entry = lang_map.setdefault(lang, {"language": lang, "count": 0, "stars": 0})
+        entry["count"] += 1
+        entry["stars"] += int(p.stars_count or 0)
+
+    total_projects = len(projects)
+    language_distribution = sorted(
+        [
+            {
+                **entry,
+                "percentage": round((entry["count"] / total_projects) * 100, 1) if total_projects else 0.0,
+            }
+            for entry in lang_map.values()
+        ],
+        key=lambda x: (-x["count"], -x["stars"], x["language"]),
+    )
+
+    # 2. Rolling 12-week commit / delivery activity (based on project updates, task creations, and completions)
+    activity_buckets = []
+    for weeks_ago in range(11, -1, -1):
+        week_end = now - timedelta(days=weeks_ago * 7)
+        week_start = week_end - timedelta(days=7)
+        label = week_end.strftime("%b %d")
+        activity_buckets.append({
+            "label": label,
+            "start": week_start,
+            "end": week_end,
+            "updates": 0,
+            "tasks_completed": 0,
+            "tasks_created": 0,
+        })
+
+    for p in projects:
+        u_dt = _aware(p.updated_at)
+        for b in activity_buckets:
+            if b["start"] <= u_dt < b["end"]:
+                b["updates"] += 1
+                break
+
+    for f in all_features:
+        c_dt = _aware(f.created_at)
+        for b in activity_buckets:
+            if b["start"] <= c_dt < b["end"]:
+                b["tasks_created"] += 1
+                break
+        if f.completed_at:
+            d_dt = _aware(f.completed_at)
+            for b in activity_buckets:
+                if b["start"] <= d_dt < b["end"]:
+                    b["tasks_completed"] += 1
+                    break
+
+    commit_activity = [
+        {
+            "label": b["label"],
+            "updates": b["updates"],
+            "tasks_created": b["tasks_created"],
+            "tasks_completed": b["tasks_completed"],
+            "total": b["updates"] + b["tasks_created"] + b["tasks_completed"],
+        }
+        for b in activity_buckets
+    ]
+
+    # 3. Open issues / backlog priority breakdown & status breakdown
+    open_by_priority = {"P0": 0, "P1": 0, "P2": 0, "P3": 0}
+    open_issues_total = 0
+    completed_tasks_total = 0
+    for f in all_features:
+        if f.status == FeatureStatus.DONE:
+            completed_tasks_total += 1
+        else:
+            open_issues_total += 1
+            prio_key = f.priority.value if hasattr(f.priority, "value") else str(f.priority)
+            if prio_key in open_by_priority:
+                open_by_priority[prio_key] += 1
+
+    status_counts: dict = {}
+    for p in projects:
+        s_key = p.status.value if hasattr(p.status, "value") else str(p.status)
+        status_counts[s_key] = status_counts.get(s_key, 0) + 1
+
+    # 4. Per-repo health scores & summary stats
+    total_stars = sum(int(p.stars_count or 0) for p in projects)
+    total_forks = sum(int(p.forks_count or 0) for p in projects)
+    active_last_30d = 0
+    stale_over_90d = 0
+    repo_health_list = []
+
+    for p in projects:
+        p_features = features_by_project.get(p.id, [])
+        progress = calculate_project_progress(p, p_features)
+        open_count = sum(1 for f in p_features if f.status != FeatureStatus.DONE)
+        age_days = max(0, (now - _aware(p.updated_at)).days)
+        if age_days <= 30:
+            active_last_30d += 1
+        if age_days > 90:
+            stale_over_90d += 1
+
+        # Composite health score (0–100): recency (40) + progress (35) + docs/README (15) + live URL (10)
+        recency_score = 40 if age_days <= 7 else 30 if age_days <= 30 else 18 if age_days <= 90 else 5
+        progress_score = round((progress / 100) * 35)
+        docs_score = 15 if (p.readme_content or p.description) else 0
+        live_score = 10 if p.live_url else 0
+        health_score = min(100, recency_score + progress_score + docs_score + live_score)
+
+        repo_health_list.append({
+            "id": str(p.id),
+            "name": p.name,
+            "primary_language": p.primary_language or "Other",
+            "status": p.status.value if hasattr(p.status, "value") else str(p.status),
+            "stars_count": int(p.stars_count or 0),
+            "forks_count": int(p.forks_count or 0),
+            "open_issues": open_count,
+            "total_features": len(p_features),
+            "progress_percentage": progress,
+            "health_score": health_score,
+            "days_since_update": age_days,
+            "has_live_url": bool(p.live_url),
+            "updated_at": _aware(p.updated_at).isoformat(),
+        })
+
+    repo_health_list.sort(key=lambda r: (r["health_score"], r["stars_count"]), reverse=True)
+    avg_health = (
+        round(sum(r["health_score"] for r in repo_health_list) / len(repo_health_list))
+        if repo_health_list
+        else 0
+    )
+
+    return {
+        "summary": {
+            "total_repositories": total_projects,
+            "avg_health_score": avg_health,
+            "total_stars": total_stars,
+            "total_forks": total_forks,
+            "open_issues": open_issues_total,
+            "completed_tasks": completed_tasks_total,
+            "active_last_30d": active_last_30d,
+            "stale_over_90d": stale_over_90d,
+        },
+        "commit_activity": commit_activity,
+        "language_distribution": language_distribution,
+        "open_issues_by_priority": open_by_priority,
+        "status_breakdown": status_counts,
+        "repositories": repo_health_list,
+    }
+
+
 @router.get("/{project_id}", response_model=ProjectDetailResponse)
 def get_project_detail(
     project_id: uuid.UUID,
