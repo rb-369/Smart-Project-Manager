@@ -63,6 +63,55 @@ export interface BatchReorderItem {
   order_index: number;
 }
 
+export interface HealthActivityBucket {
+  label: string;
+  updates: number;
+  tasks_created: number;
+  tasks_completed: number;
+  total: number;
+}
+
+export interface HealthLanguageItem {
+  language: string;
+  count: number;
+  stars: number;
+  percentage: number;
+}
+
+export interface RepoHealthItem {
+  id: string;
+  name: string;
+  primary_language: string;
+  status: ProjectStatus;
+  stars_count: number;
+  forks_count: number;
+  open_issues: number;
+  total_features: number;
+  progress_percentage: number;
+  health_score: number;
+  days_since_update: number;
+  has_live_url: boolean;
+  updated_at: string;
+}
+
+export interface HealthAnalyticsResponse {
+  summary: {
+    total_repositories: number;
+    avg_health_score: number;
+    total_stars: number;
+    total_forks: number;
+    open_issues: number;
+    completed_tasks: number;
+    active_last_30d: number;
+    stale_over_90d: number;
+  };
+  commit_activity: HealthActivityBucket[];
+  language_distribution: HealthLanguageItem[];
+  open_issues_by_priority: Record<FeaturePriority, number>;
+  status_breakdown: Record<string, number>;
+  repositories: RepoHealthItem[];
+}
+
 export interface ProjectDetail extends ProjectSummary {
   features: Feature[];
   use_manual_progress: boolean;

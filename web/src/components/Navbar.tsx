@@ -9,6 +9,7 @@ import {
   RefreshCw, 
   Search, 
   LayoutDashboard, 
+  Activity,
   Lightbulb, 
   Settings,
   CheckCircle2,
@@ -41,6 +42,7 @@ export function Navbar({ onSyncSuccess, searchQuery, onSearchChange }: NavbarPro
 
   const navLinks = [
     { label: 'Dashboard', href: '/dashboard', icon: LayoutDashboard },
+    { label: 'Health', href: '/health', icon: Activity },
     { label: 'Copilot AI', href: '/chat', icon: Bot },
     { label: 'Project Ideas', href: '/ideas', icon: Lightbulb },
     { label: 'Settings', href: '/settings', icon: Settings },

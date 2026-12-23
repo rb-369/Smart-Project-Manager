@@ -240,4 +240,8 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ items }),
     }),
+  getProjectsHealthAnalytics: () =>
+    request<import('../types').HealthAnalyticsResponse>('/projects/analytics/health', {
+      method: 'GET',
+    }),
 };
